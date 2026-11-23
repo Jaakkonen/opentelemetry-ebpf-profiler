@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -13,10 +16,12 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/host"
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
+	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/libc"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/lpm"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
+	"go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo"
 	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
@@ -594,4 +599,75 @@ func TestSynchronizeProcessRunEnrichers(t *testing.T) {
 	require.Equal(2, enricherCalls)
 	meta, _ = pm.metaForPID(pid)
 	require.Equal("foobarbaz", meta.ExtraMeta[key])
+}
+
+// failingMapsProcess is a process whose /proc/PID/maps iteration reports one
+// readable executable mapping and then fails with err, e.g. because the
+// process exited during synchronization.
+type failingMapsProcess struct {
+	testProcess
+	err error
+}
+
+func (p *failingMapsProcess) IterateMappings(
+	callback func(process.RawMapping) bool,
+) (uint32, error) {
+	callback(process.RawMapping{
+		Vaddr:  0x400000,
+		Length: 0x1000,
+		Flags:  elf.PF_R | elf.PF_X,
+		Device: 1,
+		Inode:  2,
+		Path:   "execinfomanager/testdata/vdso.arch64.withframe",
+	})
+	return 0, p.err
+}
+
+func (p *failingMapsProcess) OpenMappingFile(m *process.RawMapping) (fs.File, error) {
+	return os.Open(m.Path)
+}
+
+func (p *failingMapsProcess) CalculateMappingFileID(*process.RawMapping) (libpf.FileID, error) {
+	return libpf.NewFileID(1, 2), nil
+}
+
+func TestSynchronizeProcessReleasesMappingsOnIterationError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err        error
+		wantLoaded metrics.MetricValue
+	}{
+		"process exited": {
+			err: &os.PathError{Op: "read", Path: "/proc/123/maps", Err: syscall.ESRCH},
+		},
+		"no such file": {err: os.ErrNotExist},
+		"permission":   {err: os.ErrPermission},
+		"no mappings":  {err: process.ErrNoMappings},
+		// The collected mappings are published, so they keep their reference.
+		"callback stopped": {err: process.ErrCallbackStopped, wantLoaded: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pm, err := New(Config{
+				InterpretersConfig:    interpreterconfig.NoInterpreters(),
+				MonitorInterval:       time.Hour,
+				ExecutableUnloadDelay: time.Hour,
+				EbpfHandler:           &testEbpfHandler{},
+				StackDeltaProvider:    elfunwindinfo.NewStackDeltaProvider(),
+				IncludeEnvVars:        libpf.Set[string]{},
+			})
+			require.NoError(t, err)
+			t.Cleanup(pm.Close)
+
+			pm.SynchronizeProcess(&failingMapsProcess{
+				testProcess: testProcess{pid: 123},
+				err:         tc.err,
+			})
+
+			// Removing the unreferenced executables leaves only those that
+			// published mappings still reference.
+			require.NoError(t, pm.eim.CleanupUnused(0))
+			summary := metrics.Summary{}
+			pm.eim.UpdateMetricSummary(summary)
+			assert.Equal(t, tc.wantLoaded, summary[metrics.IDNumExeIDLoadedToEBPF])
+		})
+	}
 }

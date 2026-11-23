@@ -746,13 +746,23 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 	elapsed := time.Since(start)
 	pm.mappingStats.numProcParseErrors.Add(numParseErrors)
 
+	if errors.Is(err, process.ErrCallbackStopped) {
+		// Defensive: the current callback does not stop early, but the
+		// IterateMappings contract allows it. Treat as non-fatal and
+		// continue with whatever mappings were collected so far.
+		err = nil
+	}
+
 	if err != nil {
+		// Every case below returns before the new mappings are published,
+		// so processPIDExit and later synchronizations never see them.
+		// Release the executable references newFrameMapping took for them,
+		// or their executables' eBPF maps stay loaded for good.
+		for _, m := range mpAdd {
+			pm.eim.DecRef(host.FileIDFromLibpf(m.FrameMapping.Value().File.Value().FileID))
+		}
+
 		switch {
-		case errors.Is(err, process.ErrCallbackStopped):
-			// Defensive: the current callback does not stop early, but the
-			// IterateMappings contract allows it. Treat as non-fatal and
-			// continue with whatever mappings were collected so far.
-			err = nil
 		case os.IsPermission(err):
 			// Ignore the synchronization completely in case of permission
 			// error. This implies the process is still alive, but we cannot
